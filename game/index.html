@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ember Circuit — Top-Down Arcade Racing</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #070b12;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    color: #dfe7f2;
+  }
+  body {
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 12px;
+  }
+  #wrap {
+    width: min(1280px, 100%);
+    aspect-ratio: 16 / 9;
+    border-radius: 12px;
+    overflow: hidden;
+    box-shadow: 0 18px 60px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    background: #0d1526;
+    cursor: default;
+  }
+  footer {
+    font-size: 13px;
+    color: #7d8aa5;
+    text-align: center;
+    line-height: 1.5;
+  }
+  footer b { color: #9fb2c8; }
+</style>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="game" width="1280" height="720"></canvas>
+  </div>
+  <footer>
+    <b>Ember Circuit</b> — an original top-down arcade racer. Three tracks, six cars, five rivals, three laps.<br>
+    Drive with arrow keys or WASD · Space to drift · P pause · R restart · M mute · Click the menus with the mouse.
+  </footer>
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
