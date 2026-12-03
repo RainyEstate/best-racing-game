@@ -6,7 +6,7 @@
 
 Ember Circuit — an original top-down 2D arcade racer: three tracks, six cars, five AI rivals, three laps, all in pure canvas + vanilla JS. No external assets, no network requests; every sound is synthesised with WebAudio.
 
-Three original circuits (Catmull-Rom spline centrelines): Ember Oval (easy), Serpent Pass (medium), Neon Harbour (hard). Six cars with distinct top speed, acceleration and grip. Five AI rivals with individual skill, racing lines and aggression — they brake for corners and rubber-band so the field stays close. Three laps with checkpoint progress (no cutting), lap counter, speed readout, live position, race timer, best lap, minimap, boost pads, off-track grass slowdown, wall scrapes with sparks, car-to-car collisions, drift with smoke and skid marks, 3-2-1-GO countdown, pause, restart and mute. Menus for track and car select, a watch-demo mode, and a results screen with full standings.
+Three original circuits (Catmull-Rom spline centrelines): Ashloop (easy), Cinder Twist (medium), Ember Ridge (hard). Six cars with distinct top speed, acceleration, grip and steering. Five AI rivals with individual skill and racing lines — they brake for corners, drift the hairpins and rubber-band so the field stays close. Three laps with checkpoint gates (no cutting), lap counter, speed readout, live position, race timer, best lap, minimap, off-track slowdown, wall scrapes with sparks, car-to-car collisions, handbrake drift with smoke and skid marks, 3-2-1-GO countdown, pause, restart and mute. Menus for track and car select, a watch-demo mode, and a results screen with full standings.
 
 ## Run it
 

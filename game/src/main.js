@@ -1,379 +1,367 @@
-// main.js — Ember Circuit: the game itself.
-//
-// A top-down arcade racer: six cars, three original tracks, three laps,
-// five AI rivals that brake for corners and rubber-band to keep the field
-// close. States: menu -> countdown -> racing -> (paused) -> results.
-// Everything is drawn on one canvas; every sound is synthesised.
+// Ember Circuit — game entry point and race loop.
+// Owns the state machine (menu, countdown, racing, paused, finished), the
+// fixed-step physics loop, particles and skid marks, and the `window.__ember`
+// hook the end-to-end tests use. Rendering, physics, input and audio live in
+// their own modules; this file only wires them together.
 
-import { TRACKS, LAPS } from './tracks.js';
-import { Car, CAR_DEFS, DRIVERS } from './cars.js';
-import { Input } from './input.js';
-import { AudioEngine } from './audio.js';
-import { Particles, drawWorld, drawCar, drawHud } from './render.js';
-import { drawMenu, drawResults, drawPause, hitButton } from './ui.js';
+import { TRACKS, buildTrack } from './tracks.js';
+import { CAR_MODELS, Car } from './cars.js';
+import { createInput } from './input.js';
+import { createAudio } from './audio.js';
+import { createRenderer } from './render.js';
+import { createUI, fmtTime } from './ui.js';
 
-const VIEW_W = 1280;
-const VIEW_H = 720;
+const TOTAL_LAPS = 3;
+const STEP = 1 / 60;
+const params = new URLSearchParams(location.search);
 
-class Game {
-  constructor(canvas) {
-    this.canvas = canvas;
-    this.ctx = canvas.getContext('2d');
-    this.input = new Input(canvas);
-    this.audio = new AudioEngine();
-    this.particles = new Particles();
-    this.view = { width: VIEW_W, height: VIEW_H, camX: 0, camY: 0, zoom: 0.9 };
-    this.state = 'menu'; // menu | countdown | racing | paused | results
-    this.selectedTrack = 0;
-    this.selectedCar = 0;
-    this.demo = false;
-    this.timeScale = 1;
-    this.cars = [];
-    this.player = null;
-    this.track = TRACKS[0];
-    this.raceMs = 0;
-    this.countdownMs = 0;
-    this.countdownValue = 3;
-    this.countdownLastBeep = 4;
-    this.toast = '';
-    this.toastMs = 0;
-    this.resultsAtMs = 0;
-    this.skids = [];
-    this.camX = 0;
-    this.camY = 0;
-    this.menuButtons = [];
-    this.resultsButtons = [];
-    this.pauseButtons = [];
-    this.lapFlashMs = 0;
+const canvas = document.getElementById('game');
+const renderer = createRenderer(canvas);
+const input = createInput();
+const audio = createAudio();
+input.attach();
 
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('track')) {
-      const t = Number(params.get('track'));
-      if (Number.isInteger(t) && t >= 0 && t < TRACKS.length) this.selectedTrack = t;
-    }
-    if (params.get('car')) {
-      const c = Number(params.get('car'));
-      if (Number.isInteger(c) && c >= 0 && c < CAR_DEFS.length) this.selectedCar = c;
-    }
-    if (params.get('ff')) {
-      const ff = Number(params.get('ff'));
-      if (ff > 0 && ff <= 8) this.timeScale = ff;
-    }
-    if (params.get('demo') === '1') {
-      this.demo = true;
-      this.startRace();
-    }
+const game = {
+  state: 'menu',
+  trackIdx: 0,
+  carIdx: 0,
+  track: null,
+  cars: [],
+  playerIndex: 5,
+  time: 0,
+  countdownT: 0,
+  countdownStep: -1,
+  particles: [],
+  skids: [],
+  totalLaps: TOTAL_LAPS,
+  demo: false,
+  ff: 1,
+  camera: null,
+  standings: [],
+};
 
-    // Mute / pause / restart keys are global, not per-state.
-    window.addEventListener('keydown', (e) => {
-      if (e.code === 'KeyM') this.audio.setMuted(!this.audio.muted);
-      if (e.code === 'KeyP' && (this.state === 'racing' || this.state === 'paused')) {
-        this.state = this.state === 'racing' ? 'paused' : 'racing';
-      }
-      if (e.code === 'KeyR' && (this.state === 'racing' || this.state === 'paused' || this.state === 'countdown')) {
-        this.startRace();
-      }
-    });
-    window.addEventListener('pointerdown', () => this.audio.ensure(), { once: true });
-    window.addEventListener('keydown', () => this.audio.ensure(), { once: true });
-
-    this.lastTs = performance.now();
-    requestAnimationFrame((ts) => this.frame(ts));
+function shuffle(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
   }
-
-  startRace() {
-    this.track = TRACKS[this.selectedTrack];
-    this.cars = [];
-    // Player first on the grid order, placed at the back (slot 5).
-    const playerDef = CAR_DEFS[this.selectedCar];
-    this.player = new Car(playerDef, true, 'YOU');
-    this.player.number = this.selectedCar + 1;
-    this.player.demoDrive = this.demo;
-    this.player.ai = { skill: 0.93, line: 6, aggression: 0.7 };
-    this.player.onLapCrossed = () => this.onLapCrossed(this.player);
-    this.player.onBoost = () => this.audio.boost();
-    this.player.onBump = () => this.audio.bump();
-    this.cars.push(this.player);
-    DRIVERS.forEach((d, i) => {
-      const car = new Car(CAR_DEFS[d.car], false, d.name);
-      car.number = d.car + 1;
-      car.ai = { skill: d.skill, line: d.line, aggression: d.aggression };
-      car.racePlayer = this.player;
-      car.onLapCrossed = () => this.onLapCrossed(car);
-      car.onBoost = () => {};
-      car.onBump = () => {};
-      this.cars.push(car);
-    });
-    // Grid: rivals ahead, player last — the comeback is the fun.
-    const order = [1, 2, 3, 4, 5, 0]; // car indices in grid-slot order
-    order.forEach((carIndex, slot) => {
-      this.cars[carIndex].placeOnGrid(this.track, slot, 6);
-    });
-    this.raceMs = 0;
-    this.skids = [];
-    this.particles = new Particles();
-    this.toast = '';
-    this.resultsAtMs = 0;
-    this.finishSeq = 0;
-    this.camX = this.player.x;
-    this.camY = this.player.y;
-    this.view.camX = this.player.x;
-    this.view.camY = this.player.y;
-    this.state = 'countdown';
-    this.countdownMs = 0;
-    this.countdownValue = 3;
-    this.countdownLastBeep = 4;
-    this.audio.ensure();
-  }
-
-  onLapCrossed(car) {
-    const now = this.raceMs;
-    if (car.lap > LAPS + 1) return;
-    if (car.lap === LAPS + 1) {
-      // Finished the race.
-      car.finished = true;
-      car.finishMs = now;
-      car.finishSeq = ++this.finishSeq;
-      if (car.isPlayer) {
-        this.audio.fanfare();
-        this.resultsAtMs = now + 2500;
-        this.toast = car.position === 1 ? 'YOU WIN!' : 'FINISH!';
-        this.toastMs = 2500;
-      }
-      return;
-    }
-    // A lap completed (lap 2..LAPS): record the time. A lap under 3 seconds
-    // is a timing artefact, never a real lap.
-    const lapMs = now - car.lapStart;
-    if (lapMs < 3000) return;
-    car.lastLapMs = lapMs;
-    if (car.bestLapMs == null || lapMs < car.bestLapMs) car.bestLapMs = lapMs;
-    car.lapStart = now;
-    if (car.isPlayer) {
-      this.lapFlashMs = 1200;
-      if (car.lap === LAPS) {
-        this.toast = 'FINAL LAP!';
-        this.toastMs = 2200;
-        this.audio.countdownBeep(true);
-      } else {
-        this.toast = `LAP ${car.lap}`;
-        this.toastMs = 1400;
-      }
-    }
-  }
-
-  updatePositions() {
-    // Finished cars rank by the order they crossed the line (a photo
-    // finish inside one physics step keeps the order the cars crossed in);
-    // the rest rank by how far along the track they are.
-    const score = (c) => (c.finished ? 1e12 - (c.finishSeq ?? 0) : c.progress);
-    const sorted = [...this.cars].sort((a, b) => score(b) - score(a));
-    sorted.forEach((c, i) => {
-      c.position = i + 1;
-    });
-  }
-
-  frame(ts) {
-    const rawDt = Math.min(0.05, (ts - this.lastTs) / 1000);
-    this.lastTs = ts;
-    const dt = rawDt * this.timeScale;
-    this.update(dt, rawDt);
-    this.draw();
-    this.input.endFrame();
-    requestAnimationFrame((t) => this.frame(t));
-  }
-
-  update(dt, rawDt) {
-    // Global keys.
-    if (this.input.wasPressed('Enter') && this.state === 'menu') this.startRace();
-    if (this.input.wasPressed('Enter') && this.state === 'results') this.startRace();
-    if (this.input.wasPressed('Escape') && this.state === 'results') this.state = 'menu';
-    if (this.input.wasPressed('Escape') && this.state === 'paused') this.state = 'menu';
-
-    if (this.state === 'menu') {
-      this.updateMenu();
-      return;
-    }
-    if (this.state === 'paused') {
-      this.updatePause();
-      return;
-    }
-    if (this.state === 'results') {
-      this.updateResults();
-      return;
-    }
-
-    if (this.state === 'countdown') {
-      this.countdownMs += dt * 1000;
-      const value = 3 - Math.floor(this.countdownMs / 800);
-      this.countdownValue = Math.max(0, value);
-      if (this.countdownValue < this.countdownLastBeep) {
-        this.countdownLastBeep = this.countdownValue;
-        this.audio.countdownBeep(this.countdownValue === 0);
-        if (this.countdownValue === 0) {
-          // Green light: start the clocks.
-          this.state = 'racing';
-          for (const c of this.cars) c.lapStart = 0;
-        }
-      }
-      // Hold the cars on the grid while the lights count down.
-      return;
-    }
-
-    // Racing.
-    this.raceMs += dt * 1000;
-    if (this.toastMs > 0) this.toastMs -= dt * 1000;
-    else this.toast = '';
-    if (this.lapFlashMs > 0) this.lapFlashMs -= dt * 1000;
-
-    const drive = this.input.drive();
-    // Substep the physics at 60 Hz: a slow frame (or fast-forward) must
-    // never take one giant step, or the cars spin and the AI oscillates.
-    const substeps = Math.max(1, Math.ceil(dt / (1 / 60)));
-    const sdt = dt / substeps;
-    const prevPos = this.cars.map((c) => ({ x: c.x, y: c.y }));
-    for (let k = 0; k < substeps; k++) {
-      for (const car of this.cars) {
-        car.step(sdt, this.track, car.isPlayer ? drive : null, this.cars);
-      }
-    }
-    for (let i = 0; i < this.cars.length; i++) {
-      const car = this.cars[i];
-      const prevX = prevPos[i].x;
-      const prevY = prevPos[i].y;
-      // Skid marks from the rear wheels while sliding.
-      if (car.skid > 0.45 && Math.abs(car.speed) > 120) {
-        const backX = car.x - Math.cos(car.angle) * 12;
-        const backY = car.y - Math.sin(car.angle) * 12;
-        const nx = Math.cos(car.angle + Math.PI / 2);
-        const ny = Math.sin(car.angle + Math.PI / 2);
-        this.skids.push({ x1: backX + nx * 7, y1: backY + ny * 7, x2: prevX - Math.cos(car.angle) * 12 + nx * 7, y2: prevY - Math.sin(car.angle) * 12 + ny * 7 });
-        this.skids.push({ x1: backX - nx * 7, y1: backY - ny * 7, x2: prevX - Math.cos(car.angle) * 12 - nx * 7, y2: prevY - Math.sin(car.angle) * 12 - ny * 7 });
-        if (this.skids.length > 900) this.skids.splice(0, this.skids.length - 900);
-        if (Math.random() < 0.6) this.particles.smoke(backX, backY, 1);
-      }
-      if (car.scraping && Math.abs(car.speed) > 150 && Math.random() < 0.5) {
-        this.particles.sparks(car.x, car.y, 2);
-      }
-      if (car.boostTimer > 0) {
-        this.particles.boostFlame(car.x, car.y, car.angle);
-      }
-    }
-    this.particles.update(dt);
-    this.updatePositions();
-
-    // Camera follows the player, zooming out a touch at speed.
-    const speedNorm = Math.min(1, Math.abs(this.player.speed) / this.player.def.topSpeed);
-    const targetZoom = 0.92 - speedNorm * 0.18;
-    this.view.zoom += (targetZoom - this.view.zoom) * Math.min(1, rawDt * 3);
-    this.camX += (this.player.x - this.camX) * Math.min(1, rawDt * 6);
-    this.camY += (this.player.y - this.camY) * Math.min(1, rawDt * 6);
-    this.view.camX = this.camX;
-    this.view.camY = this.camY;
-
-    // Engine + skid audio from the player's car.
-    this.audio.update(speedNorm, this.player.skid, true);
-
-    // Player finished: show results once the field settles.
-    if (this.player.finished && this.resultsAtMs > 0 && this.raceMs >= this.resultsAtMs) {
-      this.state = 'results';
-      this.resultsAtMs = 0;
-      this.audio.update(0, 0, false);
-    }
-    // If every rival finished before the player, keep racing: the player
-    // still has a position to fight for.
-  }
-
-  updateMenu() {
-    const mouse = this.input.mouse;
-    if (!mouse.clicked) return;
-    for (const b of this.menuButtons) {
-      if (!hitButton(b, mouse)) continue;
-      this.audio.ensure();
-      if (b.kind === 'track') {
-        this.selectedTrack = b.index;
-        this.audio.beep(660, 0.07, 'triangle', 0.12);
-      } else if (b.kind === 'car') {
-        this.selectedCar = b.index;
-        this.audio.beep(660, 0.07, 'triangle', 0.12);
-      } else if (b.kind === 'start') {
-        this.demo = false;
-        this.startRace();
-      } else if (b.kind === 'demo') {
-        this.demo = true;
-        this.startRace();
-      }
-      return;
-    }
-  }
-
-  updatePause() {
-    const mouse = this.input.mouse;
-    if (!mouse.clicked) return;
-    for (const b of this.pauseButtons) {
-      if (!hitButton(b, mouse)) continue;
-      if (b.kind === 'resume') this.state = 'racing';
-      else if (b.kind === 'menu') this.state = 'menu';
-      return;
-    }
-  }
-
-  updateResults() {
-    const mouse = this.input.mouse;
-    if (mouse.clicked) {
-      for (const b of this.resultsButtons) {
-        if (!hitButton(b, mouse)) continue;
-        if (b.kind === 'retry') this.startRace();
-        else if (b.kind === 'next') {
-          this.selectedTrack = (this.selectedTrack + 1) % TRACKS.length;
-          this.startRace();
-        } else if (b.kind === 'menu') this.state = 'menu';
-        return;
-      }
-    }
-  }
-
-  draw() {
-    const ctx = this.ctx;
-    ctx.clearRect(0, 0, VIEW_W, VIEW_H);
-    if (this.state === 'menu') {
-      this.menuButtons = drawMenu(ctx, this);
-      return;
-    }
-    // World + cars, in every race state.
-    drawWorld(ctx, this.track, this.view, this.skids, this.particles);
-    // Draw the cars furthest back first so overlaps look right.
-    const sorted = [...this.cars].sort((a, b) => a.y - b.y);
-    ctx.save();
-    ctx.translate(VIEW_W / 2, VIEW_H / 2);
-    ctx.scale(this.view.zoom, this.view.zoom);
-    ctx.translate(-this.view.camX, -this.view.camY);
-    for (const car of sorted) drawCar(ctx, car);
-    ctx.restore();
-    if (this.state === 'racing' || this.state === 'countdown') {
-      drawHud(ctx, this);
-    } else if (this.state === 'paused') {
-      drawHud(ctx, this);
-      this.pauseButtons = drawPause(ctx, this);
-    } else if (this.state === 'results') {
-      this.resultsButtons = drawResults(ctx, this);
-    }
-  }
+  return arr;
 }
 
-function boot() {
-  const canvas = document.getElementById('game');
-  if (!canvas) return;
-  const game = new Game(canvas);
-  // Test hook: lets automated checks read the live state.
-  window.__game = game;
-  window.addEventListener('error', (e) => {
-    window.__gameError = String(e.message || e.error);
+function makeField(track, carIdx) {
+  const others = shuffle(CAR_MODELS.map((m, i) => i).filter((i) => i !== carIdx));
+  const cars = [];
+  others.forEach((mi, k) => {
+    const car = new Car(CAR_MODELS[mi], mi + 1, false);
+    car.reset(track, k);
+    cars.push(car);
+  });
+  const player = new Car(CAR_MODELS[carIdx], carIdx + 1, true);
+  player.reset(track, 5);
+  cars.push(player);
+  return cars;
+}
+
+function setupAttract(trackIdx, carIdx) {
+  game.trackIdx = trackIdx;
+  game.carIdx = carIdx;
+  game.track = buildTrack(TRACKS[trackIdx]);
+  renderer.buildLayer(game.track);
+  game.cars = makeField(game.track, carIdx);
+  game.playerIndex = game.cars.length - 1;
+  game.particles = [];
+  game.skids = [];
+  game.camera = { x: 0, y: 0, scale: 0.42 };
+}
+
+const ui = createUI({
+  onStart(t, c) {
+    audio.unlock();
+    startRace(t, c, { demo: false, ff: 1 });
+  },
+  onDemo(t, c) {
+    audio.unlock();
+    startRace(t, c, { demo: true, ff: 1 });
+  },
+  onRestart() {
+    audio.unlock();
+    startRace(game.trackIdx, game.carIdx, { demo: game.demo, ff: game.ff });
+  },
+  onMenu() {
+    backToMenu();
+  },
+  onResume() {
+    resumeRace();
+  },
+  onMute() {
+    audio.unlock();
+    return audio.toggleMute();
+  },
+  onSelect() {
+    const s = ui.getSelection();
+    setupAttract(s.trackIdx, s.carIdx);
+  },
+});
+
+function startRace(trackIdx, carIdx, opts) {
+  game.trackIdx = trackIdx;
+  game.carIdx = carIdx;
+  game.demo = !!opts.demo;
+  game.ff = opts.ff || 1;
+  game.track = buildTrack(TRACKS[trackIdx]);
+  renderer.buildLayer(game.track);
+  game.cars = makeField(game.track, carIdx);
+  game.playerIndex = game.cars.length - 1;
+  game.time = 0;
+  game.countdownT = 0;
+  game.countdownStep = -1;
+  game.particles = [];
+  game.skids = [];
+  game.camera = null;
+  game.standings = [];
+  game.state = 'countdown';
+  input.clear();
+  ui.hideMenu();
+  ui.hideResults();
+  ui.showPause(false);
+  ui.showHUD(TRACKS[trackIdx].name);
+  ui.updateHUD(game);
+}
+
+function backToMenu() {
+  game.state = 'menu';
+  game.demo = false;
+  game.ff = 1;
+  audio.setEngine(0, false);
+  audio.setSkid(false);
+  const s = ui.getSelection();
+  setupAttract(s.trackIdx, s.carIdx);
+  ui.hideHUD();
+  ui.hideCountdown();
+  ui.hideResults();
+  ui.showPause(false);
+  ui.showMenu();
+}
+
+function pauseRace() {
+  if (game.state !== 'racing' && game.state !== 'countdown') return;
+  game.state = 'paused';
+  audio.setEngine(0, false);
+  audio.setSkid(false);
+  ui.showPause(true);
+}
+
+function resumeRace() {
+  if (game.state !== 'paused') return;
+  game.state = game.countdownT < 2.25 && game.time === 0 ? 'countdown' : 'racing';
+  ui.showPause(false);
+}
+
+function finishRace() {
+  game.state = 'finished';
+  const player = game.cars[game.playerIndex];
+  audio.setEngine(0, false);
+  audio.setSkid(false);
+  audio.fanfare();
+  game.standings = [...game.cars]
+    .sort((a, b) => b.lap - a.lap || b.dist - a.dist || (a.finishTime || 1e9) - (b.finishTime || 1e9))
+    .map((car) => ({ car, timeAtEnd: game.time }));
+  if (player.bestLap) ui.saveBest(game.track.def.id, player.bestLap);
+  ui.showResults(game.standings, player);
+  ui.toast(player === game.standings[0].car ? 'You won!' : `Finished P${player.position} — nice drive.`);
+}
+
+function spawnParticles(car, dt) {
+  const spd = Math.abs(car.speed);
+  if (car.offTrack && spd > 120 && Math.random() < 0.6) {
+    game.particles.push({
+      x: car.x - Math.cos(car.angle) * 16,
+      y: car.y - Math.sin(car.angle) * 16,
+      vx: (Math.random() - 0.5) * 40,
+      vy: (Math.random() - 0.5) * 40,
+      life: 0.7,
+      maxLife: 0.7,
+      size: 3 + Math.random() * 4,
+      color: 'rgba(150,120,80,0.7)',
+    });
+  }
+  if (car.drifting && Math.random() < 0.8) {
+    game.particles.push({
+      x: car.x - Math.cos(car.angle) * 16,
+      y: car.y - Math.sin(car.angle) * 16,
+      vx: (Math.random() - 0.5) * 30,
+      vy: (Math.random() - 0.5) * 30,
+      life: 0.5,
+      maxLife: 0.5,
+      size: 2 + Math.random() * 3,
+      color: 'rgba(220,220,220,0.6)',
+    });
+  }
+  if (car.scraping && Math.random() < 0.7) {
+    game.particles.push({
+      x: car.x,
+      y: car.y,
+      vx: (Math.random() - 0.5) * 160,
+      vy: (Math.random() - 0.5) * 160,
+      life: 0.35,
+      maxLife: 0.35,
+      size: 1.5 + Math.random() * 2,
+      color: 'rgba(255,180,60,0.9)',
+    });
+  }
+  if (game.particles.length > 240) game.particles.splice(0, game.particles.length - 240);
+}
+
+function stepPhysics(dt) {
+  game.time += dt;
+  const player = game.cars[game.playerIndex];
+  const lapBefore = player ? player.lap : 0;
+  for (const car of game.cars) {
+    const ctrl = car.isPlayer
+      ? game.demo
+        ? car.aiControl(game.track, player.dist, game.time)
+        : input.drive()
+      : car.aiControl(game.track, player.dist, game.time);
+    const wasScraping = car.scraping;
+    car.step(dt, ctrl, game.track, game.cars, game.time);
+    if (car.isPlayer && car.scraping && !wasScraping) audio.thud();
+    if (car.drifting) {
+      if (car.skidX !== undefined) {
+        game.skids.push({ x1: car.skidX, y1: car.skidY, x2: car.x, y2: car.y, life: 1 });
+      }
+      car.skidX = car.x;
+      car.skidY = car.y;
+    } else {
+      car.skidX = undefined;
+      car.skidY = undefined;
+    }
+    spawnParticles(car, dt);
+  }
+  if (player && player.lap > lapBefore && !player.finished) {
+    audio.lapBeep();
+    ui.toast(`Lap ${player.lap + 1} — last lap ${fmtTime(player.lastLap)}`);
+  }
+  // Positions from lap count, then distance along the loop.
+  const order = [...game.cars].sort((a, b) => b.lap - a.lap || b.dist - a.dist);
+  order.forEach((car, i) => {
+    car.position = i + 1;
+  });
+  for (const s of game.skids) s.life -= dt * 0.22;
+  game.skids = game.skids.filter((s) => s.life > 0);
+  if (game.skids.length > 420) game.skids.splice(0, game.skids.length - 420);
+  for (const p of game.particles) {
+    p.life -= dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+  }
+  game.particles = game.particles.filter((p) => p.life > 0);
+  if (player) {
+    audio.setEngine(Math.min(1, Math.abs(player.speed) / player.model.top), player.drifting);
+    audio.setSkid(player.drifting);
+  }
+  if (player && player.finished) finishRace();
+}
+
+let lastT = 0;
+let acc = 0;
+
+function frame(t) {
+  requestAnimationFrame(frame);
+  const now = t / 1000;
+  let dt = lastT ? now - lastT : 0.016;
+  lastT = now;
+  if (dt > 0.1) dt = 0.1;
+
+  if (game.state === 'menu') {
+    const b = game.track.bounds;
+    const cx = (b.minX + b.maxX) / 2;
+    const cy = (b.minY + b.maxY) / 2;
+    const a = now * 0.07;
+    game.camera = { x: cx + Math.cos(a) * 620, y: cy + Math.sin(a) * 420, scale: 0.42 };
+    if (input.wasPressed('confirm')) {
+      const s = ui.getSelection();
+      audio.unlock();
+      startRace(s.trackIdx, s.carIdx, { demo: false, ff: 1 });
+    }
+  } else if (game.state === 'countdown') {
+    game.countdownT += dt;
+    const step = Math.floor(game.countdownT / 0.75);
+    if (step !== game.countdownStep) {
+      game.countdownStep = step;
+      if (step < 3) {
+        ui.showCountdown(String(3 - step));
+        audio.beep(660, 0.12);
+      } else {
+        ui.showCountdown('GO!');
+        audio.goBeep();
+        setTimeout(() => ui.hideCountdown(), 450);
+        game.state = 'racing';
+      }
+    }
+  } else if (game.state === 'racing') {
+    acc += dt * game.ff;
+    let n = 0;
+    while (acc >= STEP && n < 240) {
+      stepPhysics(STEP);
+      acc -= STEP;
+      n++;
+      if (game.state !== 'racing') break;
+    }
+    if (n >= 240) acc = 0;
+    ui.updateHUD(game);
+    if (input.wasPressed('pause')) pauseRace();
+    if (input.wasPressed('restart')) startRace(game.trackIdx, game.carIdx, { demo: game.demo, ff: game.ff });
+    if (input.wasPressed('menu')) backToMenu();
+  } else if (game.state === 'paused') {
+    if (input.wasPressed('pause')) resumeRace();
+    if (input.wasPressed('restart')) startRace(game.trackIdx, game.carIdx, { demo: game.demo, ff: game.ff });
+    if (input.wasPressed('menu')) backToMenu();
+  } else if (game.state === 'finished') {
+    if (input.wasPressed('restart')) startRace(game.trackIdx, game.carIdx, { demo: game.demo, ff: game.ff });
+    if (input.wasPressed('menu')) backToMenu();
+  }
+
+  if (input.wasPressed('mute')) {
+    audio.unlock();
+    const muted = audio.toggleMute();
+    const btn = document.getElementById('btn-mute');
+    if (btn) btn.textContent = muted ? '🔇 Sound off' : '🔊 Sound on';
+  }
+  input.endFrame();
+
+  renderer.draw({
+    track: game.track,
+    cars: game.cars,
+    playerIndex: game.playerIndex,
+    particles: game.particles,
+    skids: game.skids,
+    camera: game.camera,
+    showMinimap: game.state !== 'menu',
+    state: game.state,
+    time: now,
   });
 }
 
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', boot);
-} else {
-  boot();
+// Boot: attract mode behind the menu, then the loop.
+const bootTrack = Math.min(2, Math.max(0, parseInt(params.get('track') || '0', 10) || 0));
+const bootCar = Math.min(5, Math.max(0, parseInt(params.get('car') || '0', 10) || 0));
+ui.setSelection(bootTrack, bootCar);
+setupAttract(bootTrack, bootCar);
+ui.showMenu();
+requestAnimationFrame(frame);
+
+// Auto-start for demos and tests: ?demo=1&track=N&car=N&ff=N.
+if (params.get('demo') === '1') {
+  const ff = Math.min(8, Math.max(1, parseFloat(params.get('ff') || '1') || 1));
+  setTimeout(() => startRace(bootTrack, bootCar, { demo: true, ff }), 300);
 }
+
+window.__ember = {
+  game,
+  startRace,
+  backToMenu,
+  pauseRace,
+  resumeRace,
+  TRACKS,
+  CAR_MODELS,
+};

@@ -3,58 +3,211 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ember Circuit — Top-Down Arcade Racing</title>
+<title>Ember Circuit — top-down arcade racing</title>
 <link rel="icon" href="data:,">
 <style>
-  :root { color-scheme: dark; }
-  * { box-sizing: border-box; }
-  html, body {
-    margin: 0;
-    padding: 0;
-    background: #070b12;
-    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-    color: #dfe7f2;
-  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: #0d0906; }
   body {
-    min-height: 100vh;
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    color: #f2ede6;
     display: flex;
-    flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 10px;
-    padding: 12px;
-  }
-  #wrap {
-    width: min(1280px, 100%);
-    aspect-ratio: 16 / 9;
-    border-radius: 12px;
     overflow: hidden;
-    box-shadow: 0 18px 60px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.08);
   }
-  canvas {
-    display: block;
-    width: 100%;
-    height: 100%;
-    background: #0d1526;
-    cursor: default;
+  #app {
+    position: relative;
+    width: 1280px;
+    height: 720px;
+    max-width: 100vw;
+    max-height: 100vh;
+    aspect-ratio: 16 / 9;
+    box-shadow: 0 0 60px rgba(255, 110, 30, 0.12);
   }
-  footer {
-    font-size: 13px;
-    color: #7d8aa5;
-    text-align: center;
-    line-height: 1.5;
+  canvas#game { display: block; width: 100%; height: 100%; background: #0d0906; }
+  .hidden { display: none !important; }
+
+  /* ---------- HUD ---------- */
+  #hud {
+    position: absolute; top: 0; left: 0; right: 0;
+    display: flex; justify-content: space-between; align-items: flex-start;
+    padding: 14px 18px; pointer-events: none;
+    text-shadow: 0 2px 6px rgba(0,0,0,0.8);
   }
-  footer b { color: #9fb2c8; }
+  .hud-chip {
+    background: rgba(12, 8, 5, 0.66);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 10px;
+    padding: 8px 14px;
+    backdrop-filter: blur(2px);
+  }
+  #hud-track { font-size: 15px; letter-spacing: 0.08em; text-transform: uppercase; color: #ffb02e; }
+  #hud-lap { font-size: 22px; font-weight: 700; margin-top: 2px; }
+  #hud-pos {
+    font-size: 44px; font-weight: 800; line-height: 1;
+    color: #fff; text-align: center;
+  }
+  #hud-pos small { display: block; font-size: 12px; font-weight: 600; letter-spacing: 0.18em; color: #ffb02e; margin-top: 4px; }
+  #hud-speed { font-size: 26px; font-weight: 800; text-align: right; }
+  #hud-time, #hud-best { font-size: 13px; color: #cfc8bd; text-align: right; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  #hud-time b, #hud-best b { color: #fff; font-weight: 600; }
+
+  #countdown {
+    position: absolute; top: 38%; left: 0; right: 0;
+    text-align: center; font-size: 120px; font-weight: 900;
+    color: #ff7a1a; text-shadow: 0 4px 0 rgba(0,0,0,0.4), 0 0 42px rgba(255, 122, 26, 0.55);
+    pointer-events: none;
+  }
+
+  /* ---------- Overlays ---------- */
+  .overlay {
+    position: absolute; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(10, 6, 4, 0.72);
+    backdrop-filter: blur(3px);
+  }
+  .panel {
+    width: 880px; max-width: 94%;
+    max-height: 94%; overflow-y: auto;
+    background: linear-gradient(160deg, #241610, #160d08 60%);
+    border: 1px solid rgba(255, 122, 26, 0.35);
+    border-radius: 16px;
+    padding: 26px 30px 22px;
+    box-shadow: 0 18px 50px rgba(0, 0, 0, 0.6);
+  }
+  .panel h1 {
+    font-size: 44px; font-weight: 900; letter-spacing: 0.02em;
+    background: linear-gradient(90deg, #ffb02e, #ff5a2e);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .panel h2 { font-size: 30px; font-weight: 800; margin-bottom: 12px; }
+  .subtitle { color: #cfc8bd; margin: 6px 0 18px; font-size: 15px; }
+  .section-label {
+    font-size: 12px; letter-spacing: 0.18em; text-transform: uppercase;
+    color: #ffb02e; margin: 16px 0 8px; font-weight: 700;
+  }
+  #track-list { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .track-card {
+    text-align: left; background: #2a1a10; color: #f2ede6;
+    border: 2px solid transparent; border-radius: 12px; padding: 12px 14px;
+    cursor: pointer; font-family: inherit;
+  }
+  .track-card:hover { border-color: rgba(255, 122, 26, 0.5); }
+  .track-card.selected { border-color: #ff7a1a; background: #3a2413; }
+  .track-name { display: block; font-size: 17px; font-weight: 800; }
+  .track-diff { display: block; font-size: 13px; color: #ffb02e; margin: 3px 0; }
+  .track-blurb { display: block; font-size: 12px; color: #cfc8bd; line-height: 1.45; min-height: 34px; }
+  .track-best { display: block; font-size: 12px; color: #8f8a80; margin-top: 6px; font-variant-numeric: tabular-nums; }
+  #car-list { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .car-swatch {
+    display: flex; align-items: center; gap: 9px;
+    background: #2a1a10; color: #f2ede6; border: 2px solid transparent;
+    border-radius: 10px; padding: 8px 10px; cursor: pointer; font-family: inherit;
+  }
+  .car-swatch:hover { border-color: rgba(255, 122, 26, 0.5); }
+  .car-swatch.selected { border-color: #ff7a1a; background: #3a2413; }
+  .swatch-chip { width: 18px; height: 18px; border-radius: 50%; border: 2px solid rgba(255,255,255,0.35); flex: none; }
+  .swatch-name { font-size: 13px; font-weight: 700; }
+  .swatch-stat { margin-left: auto; font-size: 11px; color: #8f8a80; }
+  .btn-row { display: flex; gap: 10px; margin-top: 22px; }
+  button.btn {
+    flex: 1; padding: 13px 18px; font-size: 16px; font-weight: 800;
+    font-family: inherit; border: none; border-radius: 10px; cursor: pointer;
+  }
+  .btn-primary { background: linear-gradient(90deg, #ff7a1a, #ff4d2e); color: #fff; }
+  .btn-primary:hover { filter: brightness(1.12); }
+  .btn-ghost { background: #2a1a10; color: #f2ede6; border: 1px solid rgba(255,255,255,0.2); }
+  .btn-ghost:hover { background: #3a2413; }
+  .controls { margin-top: 18px; font-size: 13px; color: #8f8a80; line-height: 1.7; }
+  .controls b { color: #cfc8bd; }
+  #btn-mute {
+    position: absolute; bottom: 16px; left: 16px; z-index: 5;
+    background: rgba(12, 8, 5, 0.66); color: #f2ede6;
+    border: 1px solid rgba(255,255,255,0.2); border-radius: 8px;
+    padding: 6px 10px; font-size: 12px; cursor: pointer; font-family: inherit;
+  }
+
+  /* ---------- Results ---------- */
+  #results-rows { width: 100%; border-collapse: collapse; margin-top: 8px; font-variant-numeric: tabular-nums; }
+  #results-rows th, #results-rows td { padding: 9px 10px; text-align: left; border-bottom: 1px solid rgba(255,255,255,0.09); font-size: 15px; }
+  #results-rows th { color: #ffb02e; font-size: 12px; letter-spacing: 0.12em; text-transform: uppercase; }
+  #results-rows tr.you-row td { background: rgba(255, 122, 26, 0.14); font-weight: 700; }
+  .dot { display: inline-block; width: 12px; height: 12px; border-radius: 50%; margin-right: 8px; vertical-align: -1px; }
+
+  #toast {
+    position: absolute; bottom: 22px; left: 50%; transform: translateX(-50%);
+    background: rgba(12, 8, 5, 0.85); border: 1px solid rgba(255, 122, 26, 0.5);
+    border-radius: 999px; padding: 8px 18px; font-size: 14px; pointer-events: none;
+  }
 </style>
 </head>
 <body>
-  <div id="wrap">
-    <canvas id="game" width="1280" height="720"></canvas>
+<div id="app">
+  <canvas id="game" width="1280" height="720"></canvas>
+
+  <div id="hud" class="hidden">
+    <div class="hud-chip">
+      <div id="hud-track">Ashloop</div>
+      <div id="hud-lap">Lap 1 / 3</div>
+    </div>
+    <div class="hud-chip"><div id="hud-pos">6th<small>POSITION</small></div></div>
+    <div class="hud-chip">
+      <div id="hud-speed">0 km/h</div>
+      <div id="hud-time">Time <b>0:00.000</b></div>
+      <div id="hud-best">Best <b>--:--.---</b></div>
+    </div>
   </div>
-  <footer>
-    <b>Ember Circuit</b> — an original top-down arcade racer. Three tracks, six cars, five rivals, three laps.<br>
-    Drive with arrow keys or WASD · Space to drift · P pause · R restart · M mute · Click the menus with the mouse.
-  </footer>
-  <script type="module" src="./src/main.js"></script>
+
+  <div id="countdown" class="hidden">3</div>
+
+  <div id="menu" class="overlay">
+    <div class="panel">
+      <h1>EMBER CIRCUIT</h1>
+      <p class="subtitle">Top-down arcade racing on volcanic tarmac. Three laps, five rivals, one finish line. Brake late, drift the hairpins, mind the walls.</p>
+      <div class="section-label">Choose a track</div>
+      <div id="track-list"></div>
+      <div class="section-label">Choose your car</div>
+      <div id="car-list"></div>
+      <div class="btn-row">
+        <button id="btn-start" class="btn btn-primary" type="button" autofocus>START RACE</button>
+        <button id="btn-demo" class="btn btn-ghost" type="button">WATCH DEMO</button>
+      </div>
+      <p class="controls">
+        <b>Drive:</b> ↑ / W accelerate &nbsp;·&nbsp; ↓ / S brake &amp; reverse &nbsp;·&nbsp; ← → / A D steer &nbsp;·&nbsp; Space handbrake drift<br>
+        <b>Race:</b> P pause &nbsp;·&nbsp; R restart &nbsp;·&nbsp; M mute &nbsp;·&nbsp; Esc menu &nbsp;·&nbsp; Enter start
+      </p>
+    </div>
+  </div>
+
+  <div id="results" class="overlay hidden">
+    <div class="panel">
+      <h2 id="results-title">Race complete</h2>
+      <table id="results-rows">
+        <thead><tr><th>#</th><th>Driver</th><th>Laps</th><th>Best lap</th><th>Total</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <div class="btn-row">
+        <button id="btn-again" class="btn btn-primary" type="button">RACE AGAIN</button>
+        <button id="btn-menu" class="btn btn-ghost" type="button">CHANGE TRACK / CAR</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="pause" class="overlay hidden">
+    <div class="panel" style="width:420px;text-align:center;">
+      <h2>Paused</h2>
+      <p class="subtitle">Take a breath. The embers are waiting.</p>
+      <div class="btn-row">
+        <button id="btn-resume" class="btn btn-primary" type="button">RESUME</button>
+        <button id="btn-quit" class="btn btn-ghost" type="button">QUIT TO MENU</button>
+      </div>
+    </div>
+  </div>
+
+  <button id="btn-mute" type="button">🔊 Sound on</button>
+  <div id="toast" class="hidden"></div>
+</div>
+<script type="module" src="./src/main.js"></script>
 </body>
 </html>

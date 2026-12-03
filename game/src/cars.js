@@ -1,274 +1,238 @@
-// cars.js — cars, arcade physics and the AI drivers.
-//
-// A car is a point with a heading and a speed, driven either by the player
-// or by a small racing brain: follow a point up the road, brake when the
-// road bends, and keep a personal racing line. No file here draws anything.
+// Ember Circuit — cars: arcade physics and AI drivers.
+// A car is a point with a heading and a velocity vector. Forward speed is a
+// scalar along the heading; the velocity keeps a lateral component that grip
+// bleeds away, which is what makes a handbrake slide feel like a slide. AI
+// drivers steer at a point ahead on the centreline and brake for corners.
 
-import { TRACK_HALF_WIDTH } from './tracks.js';
+import { closestOnTrack, curvatureAt, pointAt } from './tracks.js';
 
-export const CAR_LENGTH = 34;
-export const CAR_WIDTH = 18;
-
-// Six original cars. Same top speed family, different feel: a quick car
-// that slides, a grippy car that tops out early, and the balanced middle.
-export const CAR_DEFS = [
-  { id: 'ember', name: 'Ember GT', color: '#ff5a3c', dark: '#a32c16', topSpeed: 380, accel: 300, grip: 3.4, desc: 'Balanced all-rounder.' },
-  { id: 'volt', name: 'Volt RS', color: '#38d9ff', dark: '#14708a', topSpeed: 410, accel: 260, grip: 3.0, desc: 'Fastest top end.' },
-  { id: 'moss', name: 'Moss R', color: '#7dff5e', dark: '#2f7a1e', topSpeed: 360, accel: 330, grip: 4.2, desc: 'Grips and launches.' },
-  { id: 'plum', name: 'Plum S', color: '#c77dff', dark: '#6a2fb0', topSpeed: 390, accel: 280, grip: 3.5, desc: 'Smooth and quick.' },
-  { id: 'gold', name: 'Gold Rush', color: '#ffc93c', dark: '#9a7410', topSpeed: 370, accel: 310, grip: 3.8, desc: 'Strong brakes.' },
-  { id: 'snow', name: 'Snow Fox', color: '#eef4ff', dark: '#7d8aa5', topSpeed: 385, accel: 290, grip: 3.6, desc: 'Calm and quick.' },
+/** The six cars to pick from. Top speed is world units per second. */
+export const CAR_MODELS = [
+  { name: 'Ember GT', color: '#ff5a2e', top: 560, accel: 330, grip: 0.82, steer: 1.0 },
+  { name: 'Ash Fox', color: '#ffb02e', top: 585, accel: 300, grip: 0.74, steer: 0.95 },
+  { name: 'Cinder Dart', color: '#2e9dff', top: 545, accel: 360, grip: 0.86, steer: 1.08 },
+  { name: 'Magma Hawk', color: '#c44dff', top: 600, accel: 285, grip: 0.68, steer: 0.9 },
+  { name: 'Coal Runner', color: '#37d67a', top: 530, accel: 345, grip: 0.9, steer: 1.12 },
+  { name: 'Spark Coupe', color: '#f2f2f2', top: 570, accel: 315, grip: 0.78, steer: 1.0 },
 ];
 
-// The five AI rivals. Each has a skill (how close to the ideal line and
-// speed it drives), a racing-line offset and a little aggression.
-export const DRIVERS = [
-  { name: 'Vex', car: 1, skill: 0.97, line: -14, aggression: 0.9 },
-  { name: 'Mira', car: 3, skill: 0.94, line: 12, aggression: 0.7 },
-  { name: 'Juno', car: 4, skill: 0.91, line: -8, aggression: 0.8 },
-  { name: 'Kip', car: 2, skill: 0.88, line: 16, aggression: 0.6 },
-  { name: 'Rook', car: 5, skill: 0.84, line: -18, aggression: 0.5 },
-];
+const CHECKPOINTS = [0.25, 0.5, 0.75, 1.0];
+const CAR_HALF = 13;
+const BODY_R = 15;
 
 function clamp(v, lo, hi) {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
-function angleDiff(a, b) {
-  let d = a - b;
-  while (d > Math.PI) d -= 2 * Math.PI;
-  while (d < -Math.PI) d += 2 * Math.PI;
+/** Shortest signed angle from `a` to `b`, in (-PI, PI]. */
+function angleTo(a, b) {
+  let d = b - a;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d <= -Math.PI) d += Math.PI * 2;
   return d;
 }
 
 export class Car {
-  constructor(def, isPlayer, driverName) {
-    this.def = def;
+  constructor(model, number, isPlayer) {
+    this.model = model;
+    this.number = number;
     this.isPlayer = isPlayer;
-    this.driverName = driverName;
+    this.color = model.color;
+    // Skill jitter for AI drivers: each one is a little different.
+    this.skill = 0.94 + Math.random() * 0.1;
+    this.wobble = Math.random() * Math.PI * 2;
+    this.reset(null, 0);
+  }
+
+  /** Place the car on the grid behind the start line. `slot` 0 is the front. */
+  reset(track, slot) {
     this.x = 0;
     this.y = 0;
     this.angle = 0;
-    this.speed = 0; // px/s along the heading
-    this.steer = 0;
-    this.drifting = false;
+    this.speed = 0;
+    this.vx = 0;
+    this.vy = 0;
+    this.lap = 0;
+    this.dist = 0;
+    this.lapBase = 0;
+    this.nextCp = 0;
+    this.checks = [false, false, false];
+    this.hint = 0;
+    this.progress = 0;
+    this.lateral = 0;
     this.offTrack = false;
     this.scraping = false;
-    this.boostTimer = 0;
-    this.progress = 0; // total distance raced (can go negative at the start)
-    this.s = 0; // distance along the loop this lap
-    this.lap = 1;
-    this.lapStart = 0;
-    this.lastLapMs = null;
-    this.bestLapMs = null;
+    this.wasScraping = false;
+    this.drifting = false;
     this.finished = false;
-    this.finishMs = null;
-    this.wrongWayTimer = 0;
-    this.ai = null; // { skill, line, aggression } for rivals
-    this.steerTarget = 0;
-    this.throttle = 0;
-    this.brake = 0;
-    this.skid = 0; // 0..1, how hard the tyres are sliding
-    this.spin = 0; // brief wobble after a hard hit
+    this.finishTime = 0;
+    this.lapStart = 0;
+    this.lastLap = 0;
+    this.bestLap = 0;
+    this.raceTime = 0;
+    if (track) {
+      const back = 46 + slot * 56;
+      const side = slot % 2 === 0 ? -30 : 30;
+      const at = pointAt(track, 1 - back / track.length);
+      const nx = -at.ty;
+      const ny = at.tx;
+      this.x = at.x + nx * side;
+      this.y = at.y + ny * side;
+      this.angle = Math.atan2(at.ty, at.tx);
+      this.dist = -back;
+      this.hint = 0;
+    }
   }
 
-  get kmh() {
-    return Math.round(Math.abs(this.speed) * 0.85);
-  }
-
-  placeOnGrid(track, slot, slots) {
-    // Grid slots: two columns behind the start line, player at the back.
-    const row = Math.floor(slot / 2);
-    const col = slot % 2;
-    const back = 46 + row * 52;
-    const lateral = col === 0 ? -22 : 22;
-    const p = track.pointAt(-back);
-    const heading = track.headingAt(-back);
-    const nx = Math.cos(heading + Math.PI / 2);
-    const ny = Math.sin(heading + Math.PI / 2);
-    this.x = p.x + nx * lateral;
-    this.y = p.y + ny * lateral;
-    this.angle = heading;
-    this.s = track.length - back;
-    this.progress = -back;
-    this.speed = 0;
-  }
-
-  /** One physics step. `input` is { up, down, left, right, drift }. */
-  step(dt, track, input, others) {
-    if (this.finished) {
-      // A finished car cruises to a stop off the racing line.
-      this.speed = Math.max(0, this.speed - 300 * dt);
-    } else if (this.isPlayer && !this.demoDrive) {
-      this.applyPlayerInput(dt, input);
-    } else {
-      this.applyAi(dt, track);
+  /** One physics step. `ctrl` is {up, down, left, right, drift}. */
+  step(dt, ctrl, track, others, now) {
+    const m = this.model;
+    const top = m.top * (this.offTrack ? 0.46 : 1);
+    // Throttle, brake and reverse.
+    if (ctrl.up) this.speed += m.accel * dt;
+    if (ctrl.down) {
+      if (this.speed > 40) this.speed -= 620 * dt;
+      else this.speed -= 260 * dt;
     }
+    // Drag and rolling resistance, stronger off the road.
+    const drag = this.offTrack ? 0.9 : 0.28;
+    this.speed -= this.speed * drag * dt;
+    if (this.speed > top) this.speed = top;
+    if (this.speed < -95) this.speed = -95;
+    if (!ctrl.up && !ctrl.down && Math.abs(this.speed) < 6) this.speed = 0;
 
-    // Drift: handbrake cuts grip, lets the tail step out, keeps speed.
-    // Steering authority shrinks as speed rises, so the car stays
-    // controllable flat-out and still turns in the hairpins.
-    const maxSteer = 0.55 - Math.min(0.47, Math.abs(this.speed) / 1150);
-    this.steer += (this.steerTarget - this.steer) * Math.min(1, dt * 10);
-    const steerAngle = clamp(this.steer, -maxSteer, maxSteer);
-    const gripNorm = 0.75 + this.def.grip * 0.08;
-    const turnRate =
-      steerAngle * (Math.abs(this.speed) / 46) * gripNorm * (this.drifting ? 0.6 : 1) * (this.speed < 0 ? -1 : 1);
-    this.angle += turnRate * dt;
-    if (this.spin !== 0) {
-      this.angle += this.spin * dt;
-      this.spin *= Math.pow(0.12, dt);
-      if (Math.abs(this.spin) < 0.05) this.spin = 0;
+    // Steering: less bite at high speed, none when standing still.
+    const spdN = clamp(Math.abs(this.speed) / m.top, 0, 1);
+    const steerInput = (ctrl.left ? -1 : 0) + (ctrl.right ? 1 : 0);
+    const bite = 2.5 * (0.35 + 0.65 * (1 - spdN)) * m.steer;
+    this.angle += steerInput * bite * clamp(spdN * 1.6, 0.12, 1) * dt * (this.speed >= 0 ? 1 : -1);
+
+    // Split the velocity into forward and lateral parts; grip eats the lateral
+    // part, slowly while drifting, which is the slide.
+    const fx = Math.cos(this.angle);
+    const fy = Math.sin(this.angle);
+    let fwd = this.vx * fx + this.vy * fy;
+    let latX = this.vx - fwd * fx;
+    let latY = this.vy - fwd * fy;
+    fwd = this.speed;
+    const keep = ctrl.drift && Math.abs(this.speed) > 180 ? 0.965 : 1 - m.grip * 0.16;
+    const decay = Math.pow(keep, dt * 60);
+    latX *= decay;
+    latY *= decay;
+    this.drifting = ctrl.drift && Math.abs(this.speed) > 180 && Math.hypot(latX, latY) > 26;
+    this.vx = fwd * fx + latX;
+    this.vy = fwd * fy + latY;
+    this.x += this.vx * dt;
+    this.y += this.vy * dt;
+
+    // Walls: the road edge pushes the car back and scrubs speed.
+    const near = closestOnTrack(track, this.x, this.y, this.hint);
+    this.hint = near.index;
+    this.progress = near.progress;
+    this.lateral = near.dist;
+    this.offTrack = near.dist > track.half - 6;
+    this.scraping = false;
+    if (near.dist > track.half - CAR_HALF) {
+      const over = near.dist - (track.half - CAR_HALF);
+      const nx = (near.px - this.x) / (near.dist || 1);
+      const ny = (near.py - this.y) / (near.dist || 1);
+      this.x += nx * over;
+      this.y += ny * over;
+      const outward = this.vx * -nx + this.vy * -ny;
+      if (outward > 0) {
+        this.vx += nx * outward * 1.4;
+        this.vy += ny * outward * 1.4;
+      }
+      this.speed *= Math.pow(0.995, dt * 60);
+      if (!this.wasScraping) this.speed *= 0.86;
+      this.scraping = true;
     }
+    this.wasScraping = this.scraping;
 
-    // Move.
-    const vx = Math.cos(this.angle) * this.speed;
-    const vy = Math.sin(this.angle) * this.speed;
-    this.x += vx * dt;
-    this.y += vy * dt;
-
-    // Track: how far from the centreline, and where along it.
-    const near = track.nearest(this.x, this.y);
-    const prevS = this.s;
-    this.s = near.point.s;
-    let ds = this.s - prevS;
-    const L = track.length;
-    if (ds > L / 2) ds -= L;
-    if (ds < -L / 2) ds += L;
-    this.progress += ds;
-
-    // Lap counting from progress alone: crossing the line after a full loop.
-    // Progress starts slightly negative (the grid sits behind the line),
-    // so clamp the lap at 1 until the first full loop is done.
-    const lapNow = Math.max(1, Math.floor(this.progress / L) + 1);
-    if (lapNow !== this.lap) {
-      this.lap = lapNow;
-      this.onLapCrossed?.();
-    }
-
-    // Wrong way: progress shrinking for a while.
-    if (ds < -0.5 && this.speed > 40) this.wrongWayTimer += dt;
-    else this.wrongWayTimer = Math.max(0, this.wrongWayTimer - dt * 2);
-
-    // Off-track grass drags hard; the wall scrapes and bounces.
-    this.offTrack = near.dist > TRACK_HALF_WIDTH;
-    this.scraping = near.dist > TRACK_HALF_WIDTH - 4 && near.dist <= TRACK_HALF_WIDTH + 14;
-    if (this.offTrack) {
-      this.speed *= Math.pow(0.25, dt);
-      if (Math.abs(this.speed) > 180) this.speed = 180 * Math.sign(this.speed);
-    }
-    if (near.dist > TRACK_HALF_WIDTH + 10) {
-      // Push back inside the wall and bleed speed.
-      const push = (near.dist - (TRACK_HALF_WIDTH + 10)) * 0.9;
-      const dx = (near.point.x - this.x) / near.dist;
-      const dy = (near.point.y - this.y) / near.dist;
-      this.x += dx * push;
-      this.y += dy * push;
-      this.speed *= Math.pow(0.55, dt);
-      this.skid = Math.max(this.skid, 0.7);
-    }
-
-    // Boost pads: a strip across the road at a fixed distance along it.
-    if (this.boostTimer > 0) this.boostTimer -= dt;
-    for (const bs of track.boosts) {
-      const rel = ((this.s - bs) % L + L) % L;
-      if (rel < 26 && near.dist < TRACK_HALF_WIDTH && this.boostTimer <= 0) {
-        this.boostTimer = 0.9;
-        this.speed = Math.min(this.speed + 90, this.def.topSpeed * 1.18);
-        this.onBoost?.();
+    // Car-to-car shoves: soft circles that trade a little speed.
+    for (const other of others) {
+      if (other === this) continue;
+      const dx = this.x - other.x;
+      const dy = this.y - other.y;
+      const d = Math.hypot(dx, dy);
+      const min = BODY_R * 2 - 2;
+      if (d > 0.01 && d < min) {
+        const push = (min - d) / 2;
+        const ux = dx / d;
+        const uy = dy / d;
+        this.x += ux * push;
+        this.y += uy * push;
+        other.x -= ux * push;
+        other.y -= uy * push;
+        const swap = this.speed * 0.06;
+        this.speed -= swap;
+        other.speed += swap * 0.5;
       }
     }
 
-    // Car-to-car: soft circles, push apart, trade a little speed.
-    for (const other of others) {
-      if (other === this) continue;
-      const dx = other.x - this.x;
-      const dy = other.y - this.y;
-      const d = Math.hypot(dx, dy);
-      const min = 30;
-      if (d > 0.01 && d < min) {
-        const push = (min - d) / 2;
-        const nx = dx / d;
-        const ny = dy / d;
-        this.x -= nx * push;
-        this.y -= ny * push;
-        other.x += nx * push;
-        other.y += ny * push;
-        const closing = (this.speed - other.speed) * 0.12;
-        this.speed -= closing;
-        other.speed += closing;
-        if (Math.abs(closing) > 60) {
-          this.spin = (Math.random() - 0.5) * 2.2;
-          this.onBump?.();
+    // Progress and laps: distance along the loop only moves through the local
+    // closest point, so cutting across the infield cannot skip a checkpoint.
+    const raw = near.along;
+    let delta = raw - this.lastAlong;
+    if (this.lastAlong === undefined) delta = 0;
+    if (delta < -track.length / 2) delta += track.length;
+    if (delta > track.length / 2) delta -= track.length;
+    this.lastAlong = raw;
+    if (!this.finished) {
+      this.dist += delta;
+      const L = track.length;
+      while (this.dist >= this.lapBase + CHECKPOINTS[this.nextCp] * L) {
+        if (this.nextCp < 3) {
+          this.checks[this.nextCp] = true;
+          this.nextCp++;
+        } else {
+          if (this.checks[0] && this.checks[1] && this.checks[2]) {
+            this.lap++;
+            const lapTime = now - this.lapStart;
+            this.lastLap = lapTime;
+            if (this.bestLap === 0 || lapTime < this.bestLap) this.bestLap = lapTime;
+            this.lapStart = now;
+            if (this.lap >= 3) {
+              this.finished = true;
+              this.finishTime = now;
+            }
+          }
+          this.lapBase += L;
+          this.nextCp = 0;
+          this.checks = [false, false, false];
         }
       }
     }
-
-    // Skid amount for smoke and sound: sliding sideways or drifting.
-    const headingVx = Math.cos(this.angle);
-    const headingVy = Math.sin(this.angle);
-    const lateral = Math.abs(-vx * headingVy + vy * headingVx) / Math.max(1, Math.abs(this.speed));
-    this.skid = clamp(Math.max(this.drifting ? 0.8 : 0, lateral * 1.4, this.skid - dt * 2.4), 0, 1);
+    this.raceTime = now;
   }
 
-  applyPlayerInput(dt, input) {
-    const def = this.def;
-    this.drifting = !!input.drift && Math.abs(this.speed) > 120;
-    if (input.up) {
-      const boost = this.boostTimer > 0 ? 1.35 : 1;
-      this.speed += def.accel * boost * dt;
-    } else if (input.down) {
-      this.speed -= (this.speed > 30 ? 620 : 260) * dt; // brake, then reverse
-    } else {
-      this.speed -= this.speed * 0.55 * dt; // coast drag
+  /**
+   * Drive like an AI rival: aim at a point ahead on the centreline, brake for
+   * corners, drift the hairpins, and ease off when a long way ahead of the
+   * player so the field stays close.
+   */
+  aiControl(track, playerDist, time) {
+    const m = this.model;
+    const look = 110 + Math.abs(this.speed) * 0.7;
+    const ahead = pointAt(track, this.progress + look / track.length);
+    const want = Math.atan2(ahead.y - this.y, ahead.x - this.x);
+    const steer = angleTo(this.angle, want);
+    const bend = curvatureAt(track, (this.hint + 26) % track.points.length);
+    const sharp = Math.abs(bend) > 0.055;
+    const rubber = clamp((playerDist - this.dist) / 1600, -0.045, 0.05);
+    const targetTop = m.top * this.skill * (1 + rubber);
+    const ctrl = { up: false, down: false, left: false, right: false, drift: false };
+    if (Math.abs(this.speed) < targetTop * 0.96) ctrl.up = true;
+    if (sharp && Math.abs(this.speed) > targetTop * 0.52) ctrl.down = true;
+    if (steer > 0.1) ctrl.right = true;
+    else if (steer < -0.1) ctrl.left = true;
+    if (sharp && Math.abs(steer) > 0.55 && Math.abs(this.speed) > 300) ctrl.drift = true;
+    // A touch of human wobble: occasionally coast straight for a beat instead
+    // of holding the perfect line, so rivals do not all take the identical arc.
+    if (Math.sin(time * 1.4 + this.wobble) > 0.9 && Math.abs(this.speed) > 200) {
+      ctrl.left = false;
+      ctrl.right = false;
     }
-    const top = def.topSpeed * (this.boostTimer > 0 ? 1.15 : 1);
-    this.speed = clamp(this.speed, -160, top);
-    const steerIn = (input.left ? -1 : 0) + (input.right ? 1 : 0);
-    this.steerTarget = steerIn * (this.drifting ? 1.25 : 1);
-    this.throttle = input.up ? 1 : 0;
-    this.brake = input.down ? 1 : 0;
-  }
-
-  applyAi(dt, track) {
-    const ai = this.ai || { skill: 0.93, line: 6, aggression: 0.7 };
-    const L = track.length;
-    // Rubber-banding: a rival far behind the player gets a little extra
-    // pace, one far ahead eases off, so the field stays close all race.
-    const player = this.racePlayer;
-    let pace = ai.skill;
-    if (player && !player.finished) {
-      const gap = player.progress - this.progress;
-      pace = clamp(ai.skill + gap / 5200, 0.78, 1.04);
-    }
-    const lookAhead = 70 + Math.abs(this.speed) * 0.32;
-    const targetS = this.s + lookAhead;
-    const target = track.pointAt(targetS);
-    const heading = track.headingAt(targetS);
-    const nx = Math.cos(heading + Math.PI / 2);
-    const ny = Math.sin(heading + Math.PI / 2);
-    // Each driver holds a slightly different line, wandering a touch.
-    const wander = Math.sin(this.s / 260 + ai.line) * 7;
-    const tx = target.x + nx * (ai.line + wander);
-    const ty = target.y + ny * (ai.line + wander);
-    const want = Math.atan2(ty - this.y, tx - this.x);
-    const diff = angleDiff(want, this.angle);
-    this.steerTarget = clamp(diff * 2.4, -1, 1);
-
-    // Brake early for bends: the sharper the road ahead, the slower.
-    const bend = track.bendAhead(this.s + 60, 170);
-    const cornerSpeed = this.def.topSpeed * (1 - bend * 0.62) * pace;
-    if (this.speed > cornerSpeed) {
-      this.speed -= 640 * dt;
-      this.brake = 1;
-      this.throttle = 0;
-    } else {
-      this.speed += this.def.accel * 0.92 * pace * dt;
-      this.throttle = 1;
-      this.brake = 0;
-    }
-    const top = this.def.topSpeed * pace * (this.boostTimer > 0 ? 1.15 : 1);
-    this.speed = clamp(this.speed, 0, top);
-    this.drifting = bend > 0.42 && this.speed > 300;
+    return ctrl;
   }
 }

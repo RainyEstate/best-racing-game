@@ -1,68 +1,91 @@
-// input.js — keyboard and mouse state, in one place.
-//
-// The game reads `keys` (held keys by code) and `mouse` (position and
-// clicks) each frame. Buttons in the menus are plain rectangles the UI
-// tests against the mouse, so no DOM buttons are needed.
+// Ember Circuit — keyboard input.
+// Logical actions, not key codes, so the rest of the game never cares whether
+// the player uses arrows or WASD. Edge-triggered actions (pause, restart,
+// mute) land in `pressed` and are cleared by the game loop once per frame.
 
-export class Input {
-  constructor(canvas) {
-    this.keys = new Set();
-    this.mouse = { x: 0, y: 0, clicked: false, down: false };
-    this.pressed = new Set(); // keys pressed since the last frame was read
+const KEYMAP = {
+  ArrowUp: 'up',
+  KeyW: 'up',
+  ArrowDown: 'down',
+  KeyS: 'down',
+  ArrowLeft: 'left',
+  KeyA: 'left',
+  ArrowRight: 'right',
+  KeyD: 'right',
+  Space: 'drift',
+  KeyP: 'pause',
+  KeyR: 'restart',
+  KeyM: 'mute',
+  Escape: 'menu',
+  Enter: 'confirm',
+};
 
-    window.addEventListener('keydown', (e) => {
-      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) {
-        e.preventDefault();
-      }
-      if (!e.repeat) this.pressed.add(e.code);
-      this.keys.add(e.code);
-    });
-    window.addEventListener('keyup', (e) => this.keys.delete(e.code));
-    window.addEventListener('blur', () => this.keys.clear());
+export function createInput() {
+  const held = new Set();
+  const pressed = new Set();
+  let attached = false;
 
-    const toLocal = (e) => {
-      const r = canvas.getBoundingClientRect();
+  function onKeyDown(e) {
+    const action = KEYMAP[e.code];
+    if (!action) return;
+    if (e.code === 'Space' || e.code.startsWith('Arrow')) e.preventDefault();
+    if (!e.repeat) pressed.add(action);
+    held.add(action);
+  }
+
+  function onKeyUp(e) {
+    const action = KEYMAP[e.code];
+    if (!action) return;
+    held.delete(action);
+  }
+
+  function onBlur() {
+    held.clear();
+  }
+
+  return {
+    /** True while the action's key is held down. */
+    isDown(action) {
+      return held.has(action);
+    },
+    /** True once, on the frame the action's key went down. */
+    wasPressed(action) {
+      return pressed.has(action);
+    },
+    /** The current driving controls as a plain object. */
+    drive() {
       return {
-        x: (e.clientX - r.left) * (canvas.width / r.width),
-        y: (e.clientY - r.top) * (canvas.height / r.height),
+        up: held.has('up'),
+        down: held.has('down'),
+        left: held.has('left'),
+        right: held.has('right'),
+        drift: held.has('drift'),
       };
-    };
-    canvas.addEventListener('mousemove', (e) => {
-      const p = toLocal(e);
-      this.mouse.x = p.x;
-      this.mouse.y = p.y;
-    });
-    canvas.addEventListener('mousedown', (e) => {
-      const p = toLocal(e);
-      this.mouse.x = p.x;
-      this.mouse.y = p.y;
-      this.mouse.down = true;
-      this.mouse.clicked = true;
-    });
-    window.addEventListener('mouseup', () => {
-      this.mouse.down = false;
-    });
-  }
-
-  /** Driving input for the player car, from arrows or WASD. */
-  drive() {
-    const k = this.keys;
-    return {
-      up: k.has('ArrowUp') || k.has('KeyW'),
-      down: k.has('ArrowDown') || k.has('KeyS'),
-      left: k.has('ArrowLeft') || k.has('KeyA'),
-      right: k.has('ArrowRight') || k.has('KeyD'),
-      drift: k.has('Space'),
-    };
-  }
-
-  wasPressed(code) {
-    return this.pressed.has(code);
-  }
-
-  /** Call at the end of each frame: a press counts once. */
-  endFrame() {
-    this.pressed.clear();
-    this.mouse.clicked = false;
-  }
+    },
+    /** Clear edge-triggered presses; the game loop calls this each frame. */
+    endFrame() {
+      pressed.clear();
+    },
+    /** Drop every held key, e.g. when a race starts so menu keys do not carry over. */
+    clear() {
+      held.clear();
+      pressed.clear();
+    },
+    attach() {
+      if (attached) return;
+      attached = true;
+      window.addEventListener('keydown', onKeyDown);
+      window.addEventListener('keyup', onKeyUp);
+      window.addEventListener('blur', onBlur);
+    },
+    detach() {
+      if (!attached) return;
+      attached = false;
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+      held.clear();
+      pressed.clear();
+    },
+  };
 }
