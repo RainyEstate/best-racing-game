@@ -37,7 +37,6 @@ class Game {
     this.countdownLastBeep = 4;
     this.toast = '';
     this.toastMs = 0;
-    this.announcedFinalLap = false;
     this.resultsAtMs = 0;
     this.skids = [];
     this.camX = 0;
@@ -114,7 +113,6 @@ class Game {
     this.skids = [];
     this.particles = new Particles();
     this.toast = '';
-    this.announcedFinalLap = false;
     this.resultsAtMs = 0;
     this.finishSeq = 0;
     this.camX = this.player.x;
@@ -156,7 +154,6 @@ class Game {
       if (car.lap === LAPS) {
         this.toast = 'FINAL LAP!';
         this.toastMs = 2200;
-        this.announcedFinalLap = true;
         this.audio.countdownBeep(true);
       } else {
         this.toast = `LAP ${car.lap}`;

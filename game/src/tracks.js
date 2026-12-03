@@ -49,8 +49,6 @@ function buildCentreline(points, samplesPerSpan = 24) {
     acc += d;
     pts.push(new CentrePoint(a[0], a[1], acc));
   }
-  const total = acc;
-  for (const p of pts) p.s = (p.s / total) * total;
   // Normalise s to start at the first point and wrap cleanly.
   let s = 0;
   for (let i = 0; i < pts.length; i++) {

@@ -418,9 +418,6 @@ export function drawHud(ctx, game) {
     ctx.fillStyle = '#dfe7f2';
     ctx.fillText('Hold UP / W to launch', width / 2, height / 2 + 30);
   } else if (game.state === 'racing') {
-    if (player.lap === 3 && !game.announcedFinalLap) {
-      // handled by the toast below
-    }
     if (game.toast) {
       ctx.font = 'bold 34px system-ui, sans-serif';
       ctx.fillStyle = '#ffd94a';
